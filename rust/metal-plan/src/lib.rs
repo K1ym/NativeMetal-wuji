@@ -6403,23 +6403,24 @@ mod tests {
         assert!(ADRENO840_GMEM_USABLE_BYTES > ADRENO830_GMEM_USABLE_BYTES);
         assert_eq!(tile_max_for_chip(ADRENO840_CHIP_ID), (ADRENO840_TILE_MAX_W, ADRENO840_TILE_MAX_H));
         // 1920x1536 BGRA8 (4 B/px) = 11.80 MiB -> 1 tile on A840 (15.8 MiB), multi-tile on A830 (9.8 MiB).
-        let mk_rt = |w, h| NmResourceDescriptor {
-            token: NmResourceToken { id: 1, generation: 1, kind: 1, flags: 0 },
-            gpu_va: 0x2000_0000,
-            size_bytes: (w as u64) * (h as u64) * 4,
-            width: w,
-            height: h,
-            depth: 1,
-            array_length: 1,
-            mip_levels: 1,
-            sample_count: 1,
-            pixel_format: PixelFormat::Bgra8Unorm as u16,
-            layout: ImageLayout::Linear as u16,
-            usage: 0,
-            bytes_per_row: w * 4,
-            bytes_per_image: w * h * 4,
-            coherency: 0,
-            reserved: 0,
+        let mk_rt = |w: u32, h: u32| {
+            let stride = ((w * 4) + 255) & !255;
+            let mut d = make_buffer_desc(
+                9702,
+                ADRENO740_VA_START + 0x7600_0000,
+                u64::from(stride) * u64::from((h + 3) & !3),
+                1,
+                CoherencyMode::OwnedCoherent,
+            );
+            d.token.kind = ResourceKind::Texture2D as u16;
+            d.visibility.capability_flags |=
+                native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            d.layout = ImageLayout::Linear as u16;
+            d.pixel_format = PixelFormat::Bgra8Unorm as u16;
+            d.width = w;
+            d.height = h;
+            d.stride_bytes = stride;
+            d
         };
         let rt = mk_rt(1920, 1536);
         let d830 = decide_render_mode_for_pass_mrt_for_chip(
