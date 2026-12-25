@@ -5,7 +5,7 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
-    branches: [main]
+    branches: [main, wuji-a840v2]
   workflow_dispatch:
 
 permissions:
@@ -18,6 +18,7 @@ concurrency:
 jobs:
   pr-guard:
     name: pr-guard
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -35,7 +36,7 @@ jobs:
   native-metal-linux:
     name: native-metal-linux
     needs: pr-guard
-    if: needs.pr-guard.result == 'success'
+    if: always() && (needs.pr-guard.result == 'success' || needs.pr-guard.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -68,6 +69,30 @@ jobs:
 
       - name: Run C++ ASan/UBSan unit tests and C11 ABI header check
         run: python3 tools/run_cpp_tests.py
+
+      - name: Run PM4 A830/A840v2 ASan/UBSan unit tests (NM_PM4_ENABLE_A8XX=1)
+        run: |
+          set -euo pipefail
+          TD="$(mktemp -d)"
+          trap 'rm -rf "$TD"' EXIT
+          g++ -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -DNM_PM4_ENABLE_A8XX=1 \
+            -Ischema/include \
+            -Icpp/pm4-a740/include \
+            -Icpp/pm4-a740/third_party/mesa-registers/generated \
+            cpp/pm4-a740/src/ib_writer.cpp \
+            cpp/pm4-a740/src/emitter.cpp \
+            cpp/pm4-a740/src/sysmem_3d.cpp \
+            cpp/pm4-a740/src/gmem_a740.cpp \
+            cpp/pm4-a740/src/ubwc_a740.cpp \
+            cpp/pm4-a740/src/descriptors_a740.cpp \
+            cpp/pm4-a740/tests/pm4_a740_test.cpp \
+            -o "$TD/pm4_a8xx_test"
+          "$TD/pm4_a8xx_test" \
+            "$TD/full_compute_blit.rd" "$TD/auto_segment_split.rd" "$TD/sysmem_3d.rd" \
+            "$TD/gmem_3d.rd" "$TD/ubwc4.rd" "$TD/msaa4x_vp16.rd" "$TD/layer6_7.rd" \
+            "$TD/layer8a.rd" "$TD/phase5a_fusion.rd" "$TD/p0_1_linkage_sysvals.rd"
 
       - name: Cargo check workspace
         run: cargo check --workspace --all-targets

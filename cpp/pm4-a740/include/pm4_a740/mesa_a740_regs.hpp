@@ -60,10 +60,14 @@ struct fd_reg_pair {
 #pragma GCC diagnostic pop
 #endif
 
-// Adreno 830 (A8XX) bring-up switch. Off (default): every NM_CHIP_DISPATCH compiles straight to
-// the A7XX instantiation, so A740/A750 builds carry no A8XX code and no per-call chip branch.
+// Adreno 830/840v2 (A8XX) switch. Enabled by default on Apple arm64e device builds
+// (macOS/iPadOS 27.x plugin bundles); off on host builds unless -DNM_PM4_ENABLE_A8XX=1 is passed.
 #ifndef NM_PM4_ENABLE_A8XX
+#if defined(__APPLE__) && defined(__arm64e__)
+#define NM_PM4_ENABLE_A8XX 1
+#else
 #define NM_PM4_ENABLE_A8XX 0
+#endif
 #endif
 
 // Call `fn<CHIP>(args...)` for the register layout of the chip `writer` (an IbWriter) emits for.
