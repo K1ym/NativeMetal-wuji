@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 
+#include "native_metal/resource_contract.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 
 namespace nm::pm4 {
@@ -74,10 +75,42 @@ static_assert(kA830GmemCache.vpc_bv_pos_buf_offset == 0x00bd0000u &&
 // returns, mirrored as NM_A830_GMEM_USABLE_BYTES in gmem_a740.h for the tile planner).
 inline constexpr uint32_t kA830GmemTileBytes = kA830GmemCache.depth_ccu_offset;
 
+// Adreno 840v2 (0x44050A01, SM8850): FD840 3-slice num_ccu 6 with a8xx_gen2 sizes from
+// Mesa freedreno_devices.py and 18 MiB of GMEM (sysmem depth CCU is 192 KiB THREE_QUARTER).
+inline constexpr uint32_t kA840GmemBytes = 18u * 1024u * 1024u;
+inline constexpr uint32_t kA840NumCcu = 6u;
+inline constexpr GmemCacheConfig kA840SysmemCache = a8xx_gmem_cache_config(
+    kA840GmemBytes, kA840NumCcu, 32u * 1024u, 128u * 1024u, 64u * 1024u, 128u * 1024u,
+    CCU_CACHE_SIZE_FULL, 192u * 1024u, CCU_CACHE_SIZE_THREE_QUARTER);
+inline constexpr GmemCacheConfig kA840GmemCache = a8xx_gmem_cache_config(
+    kA840GmemBytes, kA840NumCcu, 32u * 1024u, 48u * 1024u, 24u * 1024u, 16u * 1024u,
+    CCU_CACHE_SIZE_EIGHTH, 256u * 1024u, CCU_CACHE_SIZE_FULL);
+static_assert(kA840SysmemCache.vpc_bv_pos_buf_offset == 0x011d0000u &&
+              kA840SysmemCache.vpc_attr_buf_offset == 0x01110000u &&
+              kA840SysmemCache.vpc_pos_buf_offset == 0x010b0000u &&
+              kA840SysmemCache.color_ccu_offset == 0x00ff0000u &&
+              kA840SysmemCache.depth_ccu_offset == 0x00ed0000u,
+              "FD840 sysmem carve-outs");
+static_assert(kA840GmemCache.vpc_bv_pos_buf_offset == 0x011d0000u &&
+              kA840GmemCache.vpc_attr_buf_offset == 0x01188000u &&
+              kA840GmemCache.vpc_pos_buf_offset == 0x01164000u &&
+              kA840GmemCache.color_ccu_offset == 0x0114c000u &&
+              kA840GmemCache.depth_ccu_offset == 0x00fcc000u,
+              "FD840 gmem carve-outs");
+inline constexpr uint32_t kA840GmemTileBytes = kA840GmemCache.depth_ccu_offset;
+
+template <chip CHIP>
+constexpr const GmemCacheConfig &gmem_cache_config(uint32_t chip_id, bool gmem) {
+    static_assert(CHIP >= A8XX, "A7XX carve-outs are the gmem_a740.h constants");
+    if (chip_id == NM_ADRENO840_CHIP_ID) {
+        return gmem ? kA840GmemCache : kA840SysmemCache;
+    }
+    return gmem ? kA830GmemCache : kA830SysmemCache;
+}
+
 template <chip CHIP>
 constexpr const GmemCacheConfig &gmem_cache_config(bool gmem) {
-    static_assert(CHIP >= A8XX, "A7XX carve-outs are the gmem_a740.h constants");
-    return gmem ? kA830GmemCache : kA830SysmemCache;
+    return gmem_cache_config<CHIP>(NM_ADRENO830_CHIP_ID, gmem);
 }
 
 // A8XX VPC attribute, position and BV position buffer placement for one config, in Turnip's
@@ -105,18 +138,20 @@ inline std::array<struct fd_reg_pair, kVpcGmemBufRegCount> vpc_gmem_buf_regs(con
 // CCU moved out of the tile area too.
 template <chip CHIP>
 inline struct fd_reg_pair rb_ccu_cache_cntl(bool gmem, uint32_t a7xx_color_offset,
-                                            enum a6xx_ccu_cache_size a7xx_color_size) {
+                                            enum a6xx_ccu_cache_size a7xx_color_size,
+                                            uint32_t chip_id = NM_ADRENO830_CHIP_ID) {
     if constexpr (CHIP >= A8XX) {
         (void)a7xx_color_offset;
         (void)a7xx_color_size;
-        const GmemCacheConfig &c = gmem_cache_config<CHIP>(gmem);
-        return RB_CCU_CACHE_CNTL(CHIP,
+        const GmemCacheConfig &c = gmem_cache_config<CHIP>(chip_id, gmem);
+            return RB_CCU_CACHE_CNTL(CHIP,
                                  .depth_cache_size = c.depth_cache_fraction,
                                  .depth_offset = c.depth_ccu_offset,
                                  .color_cache_size = c.color_cache_fraction,
                                  .color_offset = c.color_ccu_offset, );
     } else {
         (void)gmem;
+        (void)chip_id;
         return RB_CCU_CACHE_CNTL(CHIP,
                                  .depth_offset_hi = 0,
                                  .color_offset_hi = a7xx_color_offset >> 21u,

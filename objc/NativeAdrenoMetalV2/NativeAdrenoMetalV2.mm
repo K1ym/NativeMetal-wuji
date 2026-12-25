@@ -1180,21 +1180,36 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 }
 
 // Per-chip identity & gen3+ coherency helpers (mirrors pm4 IbWriter::has_ubwc_coherency_quirk:
-// Mesa FD830 inherits a7xx_gen3 properties alongside A750).
+// Mesa FD830/FD840 inherit a7xx_gen3 properties alongside A750).
+static inline BOOL nm_v2_chip_is_a8xx(uint32_t chipId) {
+    return (chipId == NM_ADRENO830_CHIP_ID || chipId == NM_ADRENO840_CHIP_ID) ? YES : NO;
+}
+static inline BOOL nm_v2_ubwc_disabled_for_chip(uint32_t chipId) {
+    const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
+    if (env != nullptr && env[0] != '\0') {
+        return (env[0] != '0') ? YES : NO;
+    }
+    // Adreno 840v2 uses UBWC 6.0; default to TILE6_3/Linear until UBWC 6.0 flag layout is
+    // silicon-verified (opt-in test via NATIVE_METAL_DISABLE_UBWC=0).
+    return (chipId == NM_ADRENO840_CHIP_ID) ? YES : NO;
+}
 static inline BOOL nm_v2_chip_has_ubwc_coherency_quirk(uint32_t chipId) {
-    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO830_CHIP_ID) ? YES : NO;
+    return (chipId == NM_ADRENO750_CHIP_ID || nm_v2_chip_is_a8xx(chipId)) ? YES : NO;
 }
 static inline NSString *nm_v2_chip_device_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO840_CHIP_ID) return @"Qualcomm Adreno 840 (NativeMetal V2)";
     if (chipId == NM_ADRENO830_CHIP_ID) return @"Qualcomm Adreno 830 (NativeMetal V2)";
     if (chipId == NM_ADRENO750_CHIP_ID) return @"Qualcomm Adreno 750 (NativeMetal V2)";
     return @"Qualcomm Adreno 740 (NativeMetal V2)";
 }
 static inline NSString *nm_v2_chip_product_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO840_CHIP_ID) return @"Qualcomm Adreno 840";
     if (chipId == NM_ADRENO830_CHIP_ID) return @"Qualcomm Adreno 830";
     if (chipId == NM_ADRENO750_CHIP_ID) return @"Qualcomm Adreno 750";
     return @"Qualcomm Adreno 740";
 }
 static inline NSString *nm_v2_chip_family_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO840_CHIP_ID) return @"Adreno840";
     if (chipId == NM_ADRENO830_CHIP_ID) return @"Adreno830";
     if (chipId == NM_ADRENO750_CHIP_ID) return @"Adreno750";
     return @"Adreno740";
@@ -2379,6 +2394,13 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
         return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
     }();
     if (sEnvDisabled) return 0;
+    if (dev) {
+        NmV2DeviceInfo dinfo{};
+        if (nm_v2_device_get_info(dev, &dinfo) == NM_V2_OK &&
+            nm_v2_ubwc_disabled_for_chip(dinfo.chip_id)) {
+            return 0;
+        }
+    }
     // v437: Cache for 2s to avoid per-IOSurface-bind kernel calls while still honoring
     // runtime toggles. Prefer NativeAdreno IOKit QUERY capability bits (works inside iOS
     // Sandbox without sysctl-read), falling back to sysctlbyname for macOS/caihong.
@@ -3098,7 +3120,7 @@ static inline BOOL nm_v2_large_bo_pool_enabled(void) {
 static inline uint64_t nm_v2_owned_pool_max_single_bytes(uint32_t chipId) {
     // Erhai staging copies share this pool with ordinary mapped buffers. Do not
     // retain full-screen upload/readback BOs just because RAM exceeds 12 GiB.
-    return chipId != NM_ADRENO830_CHIP_ID && nm_v2_large_bo_pool_enabled()
+    return !nm_v2_chip_is_a8xx(chipId) && nm_v2_large_bo_pool_enabled()
         ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
 }
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
@@ -4334,7 +4356,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
 // and a default sampler). A8XX lays texture and sampler descriptors out differently, so A830 keeps
 // all-zero null slots, as it ran on hardware, until an A8XX null descriptor is validated there.
 static inline void nm_v2_pack_null_tex_desc(uint32_t chipId, uint32_t out[16]) {
-    if (chipId == NM_ADRENO830_CHIP_ID) {
+    if (nm_v2_chip_is_a8xx(chipId)) {
         memset(out, 0, NM_A740_BINDLESS_DESC_BYTES);
         return;
     }
@@ -4342,7 +4364,7 @@ static inline void nm_v2_pack_null_tex_desc(uint32_t chipId, uint32_t out[16]) {
 }
 
 static inline void nm_v2_pack_null_smp_desc(uint32_t chipId, uint32_t out[16]) {
-    if (chipId == NM_ADRENO830_CHIP_ID) {
+    if (nm_v2_chip_is_a8xx(chipId)) {
         memset(out, 0, NM_A740_BINDLESS_DESC_BYTES);
         return;
     }
@@ -15055,7 +15077,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         ((bpr & 63u) != 0u) || (((parentRes.gpu_va + (uint64_t)offset) & 63ULL) != 0ULL);
     // Only a read-only client raster can use a shadow on Gen8. Writable buffer
     // views must alias the original bytes, including writes through other views.
-    if (needsAlignShadow && nm_v2_device_chip_id(_device, _backendBox) == NM_ADRENO830_CHIP_ID &&
+    if (needsAlignShadow && nm_v2_chip_is_a8xx(nm_v2_device_chip_id(_device, _backendBox)) &&
         !(_isHostImport && _isGpuRo && parentRes.cpu_ptr &&
           !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) {
         nm_v2_oslog_err("buf.newLinearTex -> nil (A830 unaligned view needs a read-only client raster mtlFmt=%lu %lux%lu "
@@ -18127,12 +18149,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    static const BOOL sDisableHeapUbwc = []() {
+    static const BOOL sDisableHeapUbwcEnv = []() {
         const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
-        const char *e2 = getenv("NATIVE_METAL_DISABLE_UBWC");
-        return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
-                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
+        return (e1 && e1[0] != '\0' && e1[0] != '0') ? YES : NO;
     }();
+    const BOOL sDisableHeapUbwc = sDisableHeapUbwcEnv || nm_v2_ubwc_disabled_for_chip(chipId);
     static const BOOL sDisableHeapStorageUbwc = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_STORAGE_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
@@ -18307,14 +18328,13 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                                         BOOL is3D,
                                                         NSUInteger slices,
                                                         uint32_t chipId) {
-    static const BOOL sDisableHeapDepthUbwc = []() {
+    static const BOOL sDisableHeapDepthUbwcEnv = []() {
         const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_DEPTH_UBWC");
         const char *e2 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
-        const char *e3 = getenv("NATIVE_METAL_DISABLE_UBWC");
         return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
-                (e2 && e2[0] != '\0' && e2[0] != '0') ||
-                (e3 && e3[0] != '\0' && e3[0] != '0')) ? YES : NO;
+                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
     }();
+    const BOOL sDisableHeapDepthUbwc = sDisableHeapDepthUbwcEnv || nm_v2_ubwc_disabled_for_chip(chipId);
     const BOOL isPrivOrMem =
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
     const BOOL isSharedAllowed =
@@ -40584,7 +40604,7 @@ static inline Class nm_v2_device_superclass(void) {
     const uint64_t pageBase = ((uint64_t)addr) & ~pageMask;
     const uint64_t headSlack = (uint64_t)addr - pageBase;
     // Erhai accepts sub-page imports at halfword offsets; lengths remain byte-granular.
-    if ((addr & 1u) && nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID) return nil;
+    if ((addr & 1u) && nm_v2_chip_is_a8xx(nm_v2_state_chip_id(st))) return nil;
     if ((uint64_t)length > UINT32_MAX - headSlack - pageMask) {
         return nil;
     }
@@ -40869,12 +40889,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
     // CPU-accessible Shared/Managed, MSAA, IOSurface, scanout, and buffer-aliased textures stay Linear.
     // Diagnostic override: NATIVE_METAL_DISABLE_UBWC=1.
-    static BOOL sDisableUbwc = NO;
-    static dispatch_once_t sDisableUbwcOnce;
-    dispatch_once(&sDisableUbwcOnce, ^{
-        const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
-        sDisableUbwc = (env != nullptr && env[0] == '1');
-    });
+    const BOOL sDisableUbwc = nm_v2_ubwc_disabled_for_chip(chipId);
 
     // Allocate the entire physical texture (including mips, padding and
     // compression metadata) via the normal FP16 path. Keep the caller's
@@ -46033,7 +46048,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // (on A740 a7xx_gen2, full_regs > 12 MUST stay THREAD64 — never override to THREAD128!).
     // Adreno 830 (gen8) has no double threadsize and the pm4 emitter refuses a THREAD128 compute
     // pipeline there, so neither the reflection nor the full_regs <= 12 fallback applies.
-    pso->_threadsizeMode = (nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID) ? 0u
+    pso->_threadsizeMode = nm_v2_chip_is_a8xx(nm_v2_state_chip_id(st)) ? 0u
         : isAirCompiled
         ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));

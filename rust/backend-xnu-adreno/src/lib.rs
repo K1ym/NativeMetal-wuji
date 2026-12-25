@@ -500,7 +500,7 @@ fn arm64_wc_drain_barrier() {
     fence(Ordering::Release);
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
 }
 

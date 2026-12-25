@@ -44,6 +44,17 @@ extern "C" {
 #define NM_A830_GMEM_USABLE_BYTES       UINT32_C(0x009CC000)
 #define NM_A830_TILE_MAX_W              UINT32_C(16416)
 #define NM_A830_TILE_MAX_H              UINT32_C(16384)
+/* Adreno 840v2 (0x44050A01, FD840, a8xx_gen2, 18 MiB GMEM, num_ccu=6, num_slices=3):
+ *   - GMEM carve-outs stacked down from 0x01200000 (chip_gmem.hpp / fd6_calc_gmem_cache_offsets):
+ *       BV pos 0x11D0000, attr 0x1188000, pos 0x1164000, color CCU 0x114C000, depth CCU 0xFCC000.
+ *   - Usable GMEM tile window: 0x00FCC000 (~15.80 MiB).
+ *   - tile_align_w = 96, tile_align_h = 32, tile_max_w = 16416, tile_max_h = 16384
+ *     (Mesa main freedreno_devices.py FD840 3-slice).
+ */
+#define NM_A840_GMEM_TOTAL_BYTES        UINT32_C(0x01200000) /* 18 MiB */
+#define NM_A840_GMEM_USABLE_BYTES       UINT32_C(0x00FCC000)
+#define NM_A840_TILE_MAX_W              UINT32_C(16416)
+#define NM_A840_TILE_MAX_H              UINT32_C(16384)
 #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
 #define NM_A740_TILE_MAX_W              UINT32_C(2016)

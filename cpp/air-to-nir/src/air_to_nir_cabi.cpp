@@ -273,6 +273,7 @@ unsigned nm_air_expected_gen(uint32_t chip_id) {
     case NM_AIR_CHIP_ADRENO_750:
         return 7;
     case NM_AIR_CHIP_ADRENO_830:
+    case NM_AIR_CHIP_ADRENO_840:
         return 8;
     default:
         return 0;
@@ -298,11 +299,55 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != expected_gen) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_840 && !info) {
+        // Mesa 85fda3b36405 may not list KGSL chip_id 0x44050A01 yet: try 0xffff44050A31,
+        // otherwise synthesize FD840 (a8xx_gen2 + 3-slice a8xx_vpc_cache_lg) from FD830
+        // overlaid with a8xx_gen2 properties from FD829 (0x44030a20).
+        ctx->dev_id.chip_id = UINT64_C(0xffff44050a31);
+        info = fd_dev_info_raw(&ctx->dev_id);
+        if (!info) {
+            ctx->dev_id.chip_id = NM_AIR_CHIP_ADRENO_830;
+            const struct fd_dev_info *fd830 = fd_dev_info_raw(&ctx->dev_id);
+            if (!fd830 || fd_dev_gen(&ctx->dev_id) != expected_gen) {
+                std::free(ctx);
+                return NM_AIR_ERR_UNSUPPORTED_CHIP;
+            }
+            ctx->dev_info = *fd830;
+            struct fd_dev_id fd829_id{};
+            fd829_id.chip_id = UINT32_C(0x44030a20);
+            const struct fd_dev_info *fd829 = fd_dev_info_raw(&fd829_id);
+            if (fd829) {
+                ctx->dev_info.props.reg_size_vec4 = fd829->props.reg_size_vec4;
+                ctx->dev_info.props.sysmem_ccu_depth_cache_fraction = fd829->props.sysmem_ccu_depth_cache_fraction;
+                ctx->dev_info.props.sysmem_per_ccu_depth_cache_size = fd829->props.sysmem_per_ccu_depth_cache_size;
+                ctx->dev_info.props.has_fs_tex_prefetch = fd829->props.has_fs_tex_prefetch;
+                ctx->dev_info.props.has_salu_int_narrowing_quirk = fd829->props.has_salu_int_narrowing_quirk;
+                ctx->dev_info.props.shading_rate_matches_vk = fd829->props.shading_rate_matches_vk;
+            } else {
+                ctx->dev_info.props.reg_size_vec4 = 128;
+                ctx->dev_info.props.sysmem_per_ccu_depth_cache_size = 192 * 1024;
+                ctx->dev_info.props.sysmem_ccu_depth_cache_fraction = 3; // CCU_CACHE_SIZE_THREE_QUARTER
+                ctx->dev_info.props.has_fs_tex_prefetch = false;
+                ctx->dev_info.props.has_salu_int_narrowing_quirk = true;
+                ctx->dev_info.props.shading_rate_matches_vk = true;
+            }
+            // Preserve FD840 3-slice a8xx_vpc_cache_lg (FD829 is a8xx_vpc_cache_med).
+            ctx->dev_info.props.sysmem_vpc_bv_pos_buf_size = 32768;
+            info = &ctx->dev_info;
+        } else {
+            ctx->dev_info = *info;
+        }
+    } else {
+        if (!info || fd_dev_gen(&ctx->dev_id) != expected_gen) {
+            std::free(ctx);
+            return NM_AIR_ERR_UNSUPPORTED_CHIP;
+        }
+        ctx->dev_info = *info;
+    }
+    if (fd_dev_gen(&ctx->dev_id) != expected_gen) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
-    ctx->dev_info = *info;
     // Adreno 750 and newer (a7xx_gen3 props: A750, A830) share the preamble policies below;
     // Adreno 740 (a7xx_gen2) keeps its erratum-driven opt-ins.
     const bool a7xx_gen3_props = chip_id != NM_AIR_CHIP_ADRENO_740;
@@ -444,7 +489,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         apply_gfx_const_partition(ctx->ir3_gfx);
         apply_gfx_const_partition(ctx->ir3_gfx_safe);
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_830) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_840) {
         // IR3 budgets variable-size barrier kernels for the worst-case group.
         // Metal exposes a per-PSO limit, so do not spill to fit 16 waves. MPS
         // still aborts the process when a stitched reduction cannot run 512

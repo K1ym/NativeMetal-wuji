@@ -11172,7 +11172,8 @@ fn batch_commit_impl(
                     }
                 });
                 let is_gen3_vsc = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID
-                    || d.chip_id == native_metal_schema::ADRENO830_CHIP_ID;
+                    || d.chip_id == native_metal_schema::ADRENO830_CHIP_ID
+                    || d.chip_id == native_metal_schema::ADRENO840_CHIP_ID;
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
@@ -21203,6 +21204,10 @@ mod tests {
             lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID),
             (12 * 1024 * 1024, 8)
         );
+        assert_eq!(
+            lrz_scratch_config_for_chip(native_metal_schema::ADRENO840_CHIP_ID),
+            (12 * 1024 * 1024, 8)
+        );
         // Verify per-slot capacity fits A830 3-slice LRZ for 4096x4096 (1,212,224 B < 1.5 MiB).
         let (total, slots) = lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID);
         assert!(total / (slots as u64) >= 1_212_224);
@@ -21219,6 +21224,7 @@ mod tests {
 pub(crate) const fn lrz_scratch_config_for_chip(chip_id: u32) -> (u64, usize) {
     if chip_id == native_metal_schema::ADRENO750_CHIP_ID
         || chip_id == native_metal_schema::ADRENO830_CHIP_ID
+        || chip_id == native_metal_schema::ADRENO840_CHIP_ID
     {
         (12 * 1024 * 1024, 8)
     } else {

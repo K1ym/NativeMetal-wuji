@@ -6391,4 +6391,53 @@ mod tests {
             other => panic!("A830 should fit 2400x32 in one wide tile: {other:?}"),
         }
     }
+
+    #[test]
+    fn a840_gmem_tile_planner_uses_18mib_window_and_16k_tile_limits() {
+        use crate::layout::{
+            gmem_usable_bytes_for_chip, tile_max_for_chip, ADRENO830_GMEM_USABLE_BYTES,
+            ADRENO840_GMEM_USABLE_BYTES, ADRENO840_TILE_MAX_H, ADRENO840_TILE_MAX_W,
+        };
+        use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO840_CHIP_ID};
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO840_CHIP_ID), ADRENO840_GMEM_USABLE_BYTES);
+        assert!(ADRENO840_GMEM_USABLE_BYTES > ADRENO830_GMEM_USABLE_BYTES);
+        assert_eq!(tile_max_for_chip(ADRENO840_CHIP_ID), (ADRENO840_TILE_MAX_W, ADRENO840_TILE_MAX_H));
+        // 1920x1536 BGRA8 (4 B/px) = 11.80 MiB -> 1 tile on A840 (15.8 MiB), multi-tile on A830 (9.8 MiB).
+        let mk_rt = |w, h| NmResourceDescriptor {
+            token: NmResourceToken { id: 1, generation: 1, kind: 1, flags: 0 },
+            gpu_va: 0x2000_0000,
+            size_bytes: (w as u64) * (h as u64) * 4,
+            width: w,
+            height: h,
+            depth: 1,
+            array_length: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Linear as u16,
+            usage: 0,
+            bytes_per_row: w * 4,
+            bytes_per_image: w * h * 4,
+            coherency: 0,
+            reserved: 0,
+        };
+        let rt = mk_rt(1920, 1536);
+        let d830 = decide_render_mode_for_pass_mrt_for_chip(
+            ADRENO830_CHIP_ID, &[(&rt, true)], &[], 1920, 1536, 1, true, false,
+        );
+        let d840 = decide_render_mode_for_pass_mrt_for_chip(
+            ADRENO840_CHIP_ID, &[(&rt, true)], &[], 1920, 1536, 1, true, false,
+        );
+        match (d830, d840) {
+            (
+                RenderModeDecision::Gmem { bin_width: w3, bin_height: h3, .. },
+                RenderModeDecision::Gmem { bin_width: w4, bin_height: h4, gmem_bytes_per_bin: b4 },
+            ) => {
+                assert!(w3 < 1920 || h3 < 1536, "A830 must tile 1920x1536");
+                assert_eq!((w4, h4), (1920, 1536));
+                assert!(b4 <= ADRENO840_GMEM_USABLE_BYTES);
+            }
+            other => panic!("unexpected A830/A840 render mode decision: {other:?}"),
+        }
+    }
 }

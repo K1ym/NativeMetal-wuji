@@ -36,8 +36,10 @@ bool select_test_chip() {
         g_test_chip = NM_AIR_CHIP_ADRENO_750;
     } else if (std::strcmp(e, "830") == 0) {
         g_test_chip = NM_AIR_CHIP_ADRENO_830;
+    } else if (std::strcmp(e, "840") == 0) {
+        g_test_chip = NM_AIR_CHIP_ADRENO_840;
     } else {
-        std::fprintf(stderr, "NM_AIR_TEST_CHIP must be 740, 750 or 830 (got '%s')\n", e);
+        std::fprintf(stderr, "NM_AIR_TEST_CHIP must be 740, 750, 830 or 840 (got '%s')\n", e);
         return false;
     }
     std::printf("test_air_v6_unit: chip 0x%08x\n", g_test_chip);

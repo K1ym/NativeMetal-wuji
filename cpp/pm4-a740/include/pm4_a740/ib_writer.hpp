@@ -708,8 +708,11 @@ public:
     void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
-    // Adreno 830: A8XX register layout (template <chip CHIP> = A8XX); A740/A750 are A7XX.
-    [[nodiscard]] bool is_a8xx() const { return limits_.chip_id == NM_ADRENO830_CHIP_ID; }
+    // Adreno 830 / 840v2: A8XX register layout (template <chip CHIP> = A8XX); A740/A750 are A7XX.
+    [[nodiscard]] bool is_a840() const { return limits_.chip_id == NM_ADRENO840_CHIP_ID; }
+    [[nodiscard]] bool is_a8xx() const {
+        return limits_.chip_id == NM_ADRENO830_CHIP_ID || limits_.chip_id == NM_ADRENO840_CHIP_ID;
+    }
     // Mesa a7xx_gen3 properties, which Adreno 830 inherits (FD830 = a7xx_base + a7xx_gen3 + a8xx_*):
     // - ubwc_coherency_quirk: CACHE_FLUSH does not reliably clean + invalidate UCHE (Turnip
     //   tu_cmd_buffer.cc ubwc_coherency_quirk), so UCHE is CACHE_CLEANed and then CACHE_INVALIDATE7d,
