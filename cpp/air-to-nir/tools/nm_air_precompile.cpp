@@ -368,12 +368,39 @@ std::string json_esc(const std::string &s) {
     return o;
 }
 
+bool parse_chip_id(const char *c, uint32_t &out) {
+    if (!c || !c[0]) return false;
+    if (std::strcmp(c, "a740") == 0 || std::strcmp(c, "A740") == 0 || std::strcmp(c, "740") == 0) {
+        out = NM_AIR_CHIP_ADRENO_740;
+        return true;
+    }
+    if (std::strcmp(c, "a750") == 0 || std::strcmp(c, "A750") == 0 || std::strcmp(c, "750") == 0) {
+        out = NM_AIR_CHIP_ADRENO_750;
+        return true;
+    }
+    if (std::strcmp(c, "a830") == 0 || std::strcmp(c, "A830") == 0 || std::strcmp(c, "830") == 0) {
+        out = NM_AIR_CHIP_ADRENO_830;
+        return true;
+    }
+    if (std::strcmp(c, "a840") == 0 || std::strcmp(c, "A840") == 0 || std::strcmp(c, "840") == 0) {
+        out = NM_AIR_CHIP_ADRENO_840;
+        return true;
+    }
+    char *endp = nullptr;
+    const unsigned long parsed = std::strtoul(c, &endp, 0);
+    if (!endp || *endp != '\0' || parsed == 0 || parsed > UINT32_MAX) {
+        return false;
+    }
+    out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a740|a750|0x...]"
+                     "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a740|a750|a830|a840|0x...]"
                      " [--fc-manifest <json>]...\n",
                      argv[0]);
         return 2;
@@ -382,6 +409,12 @@ int main(int argc, char **argv) {
     const char *cache_dir = nullptr;
     bool fs_desc_set_1 = false;
     uint32_t chip_id = NM_AIR_CHIP_ADRENO_740;
+    if (const char *env_chip = std::getenv("NM_AIR_CHIP_ID"); env_chip && env_chip[0] != '\0') {
+        if (!parse_chip_id(env_chip, chip_id)) {
+            std::fprintf(stderr, "ERROR: invalid NM_AIR_CHIP_ID '%s'\n", env_chip);
+            return 2;
+        }
+    }
     std::vector<std::string> manifest_paths;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
@@ -390,22 +423,9 @@ int main(int argc, char **argv) {
             fs_desc_set_1 = true;
         } else if (std::strcmp(argv[i], "--chip") == 0 && i + 1 < argc) {
             const char *c = argv[++i];
-            if (std::strcmp(c, "a740") == 0 || std::strcmp(c, "A740") == 0 || std::strcmp(c, "740") == 0) {
-                chip_id = NM_AIR_CHIP_ADRENO_740;
-            } else if (std::strcmp(c, "a750") == 0 || std::strcmp(c, "A750") == 0 || std::strcmp(c, "750") == 0) {
-                chip_id = NM_AIR_CHIP_ADRENO_750;
-            } else if (std::strcmp(c, "a830") == 0 || std::strcmp(c, "A830") == 0 || std::strcmp(c, "830") == 0) {
-                chip_id = NM_AIR_CHIP_ADRENO_830;
-            } else if (std::strcmp(c, "a840") == 0 || std::strcmp(c, "A840") == 0 || std::strcmp(c, "840") == 0) {
-                chip_id = NM_AIR_CHIP_ADRENO_840;
-            } else {
-                char *endp = nullptr;
-                const unsigned long parsed = std::strtoul(c, &endp, 0);
-                if (!endp || *endp != '\0' || parsed == 0 || parsed > UINT32_MAX) {
-                    std::fprintf(stderr, "ERROR: invalid --chip '%s'\n", c);
-                    return 2;
-                }
-                chip_id = static_cast<uint32_t>(parsed);
+            if (!parse_chip_id(c, chip_id)) {
+                std::fprintf(stderr, "ERROR: invalid --chip '%s'\n", c);
+                return 2;
             }
         } else if (std::strcmp(argv[i], "--fc-manifest") == 0 && i + 1 < argc) {
             manifest_paths.emplace_back(argv[++i]);
