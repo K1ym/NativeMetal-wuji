@@ -5617,7 +5617,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
 }
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
-    return nm_v2_is_window_server_proc() ? 384u : 32u;
+    return nm_v2_is_window_server_proc() ? 384u : 64u;
 }
 // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
 // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
@@ -5639,8 +5639,9 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
 // v437: Grace TTL for cross-process app swapchain IOSurfaces in WindowServer whose process-local
 // CFGetRetainCount drops to 1 and IOSurfaceGetUseCount drops to 0 between frames while the
 // producer app (Weather, Safari, Finder, etc.) still owns and re-presents them 8-33ms later!
+// Other processes see the same with surfaces that come from a pool elsewhere: 1 s spans the pool's next turn.
 static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
-    return nm_v2_is_window_server_proc() ? (1000ULL * 1000ULL * 1000ULL) : 0ULL;
+    return 1000ULL * 1000ULL * 1000ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
     return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
@@ -8937,9 +8938,11 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                 }
                 if (!overlaps) continue;
                 const BOOL rIsRw = ((r->_gpuAccessMask & 2u) != 0u);
+                // A linear root maps the whole surface: the planes of a biplanar one, of different format and size, share it. Only
+                // UBWC depends on the layout.
                 const BOOL accessMatches = wantGpuReadOnly ||
-                    (rIsRw && r->_fmt == fmt && r->_width == width &&
-                     r->_height == height && r->_strideBytes == bpr);
+                    (rIsRw && ((!wantUbwc4 && !r->_isUbwc4) ||
+                     (r->_fmt == fmt && r->_width == width && r->_height == height && r->_strideBytes == bpr)));
                 const BOOL idleGeomMatches =
                     accessMatches && (r->_isUbwc4 == wantUbwc4) && !r->_ubwcUnpaired && !_ioSurfaceCacheFaulted &&
                     iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId &&
@@ -8991,8 +8994,8 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                     r->_totalPinBytes == totalPinBytes) {
                     const BOOL canReuseActive = (r->_isUbwc4 == wantUbwc4) && !r->_ubwcUnpaired &&
                         (wantGpuReadOnly ||
-                         (rIsRw && r->_fmt == fmt && r->_width == width &&
-                          r->_height == height && r->_strideBytes == bpr));
+                         (rIsRw && ((!wantUbwc4 && !r->_isUbwc4) ||
+                          (r->_fmt == fmt && r->_width == width && r->_height == height && r->_strideBytes == bpr))));
                     if (canReuseActive) {
                         activeHit = r;
                     }
@@ -13930,9 +13933,9 @@ struct NMV2FastSpecEntry {
     NSArray<NMV2Function *> *_linkedFunctions;
     NmV2ResourceInfo _shaderRes;
     NMV2ShaderBinarySlab *_shaderSlab; // nm03 P0-3: retains parent shader binary slab
-    NMV2TransientBO *_pvtmemBO;
     uint32_t _pvtmemSizePerItem;
     uint32_t _pvtmemTotalSize;
+    uint64_t _pvtmemBoBytes;           // device scratch BO size, allocated by -_flushComputePipeline
     BOOL _pvtmemPerWave;
     BOOL _hasAirCompiled;
     uint32_t _constlenVec4s;
@@ -39829,9 +39832,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
-    if (pso->_pvtmemBO) {
-        nm_v2_cb_retain_fast(_cmdBuf, pso->_pvtmemBO);
-    }
     _computePipelineDirty = YES;
     _hasLastDpWords = NO;
     if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
@@ -39936,7 +39936,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         return NO;
     }
-    const NmV2ResourceInfo pvtRes = _pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res : NmV2ResourceInfo{};
+    // PVT_MEM backs dispatches, so it is allocated by the first one that needs it. Processes that only
+    // build pipelines (cameracaptured preloads several thousand) are not charged up to 192 MiB for it.
+    NmV2ResourceInfo pvtRes{};
+    if (_pipeline->_pvtmemBoBytes != 0ULL) {
+        NMV2DeviceState *pvtSt = nm_v2_cb_device_state(_cmdBuf);
+        NMV2TransientBO *pvtBO =
+            [pvtSt _ensurePvtMemBOForTotalBytes:_pipeline->_pvtmemBoBytes
+                                        perItem:_pipeline->_pvtmemSizePerItem
+                                        perWave:_pipeline->_pvtmemPerWave];
+        if (!pvtBO) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(
+                        NM_V2_ERR_BACKEND, @"failed to allocate Adreno compute PVT_MEM scratch BO");
+                }
+            }
+            return NO;
+        }
+        nm_v2_cb_retain_fast(_cmdBuf, pvtBO);
+        pvtRes = pvtBO->_res;
+    }
     const int32_t rc = nm_v2_batch_bind_compute_pipeline_ex2(
         _cmdBuf->_batch,
         _pipeline->_shaderRes.token_id,
@@ -40763,9 +40783,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
         nm_v2_cb_retain_fast(_cmdBuf, activePipe);
-        if (activePipe->_pvtmemBO) {
-            nm_v2_cb_retain_fast(_cmdBuf, activePipe->_pvtmemBO);
-        }
         _computePipelineDirty = YES;
         _hasLastDpWords = NO;
         if (activePipe != origPipe) {
@@ -41580,7 +41597,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         _pipeline->_fullRegs, _pipeline->_halfRegs,
                         _pipeline->_sharedSizeBytes,
                         _pipeline->_pvtmemSizePerItem, _pipeline->_pvtmemTotalSize,
-                        (unsigned long long)(_pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res.gpu_va : 0ULL),
+                        (unsigned long long)_pipeline->_pvtmemBoBytes,
                         _pipeline->_wgidConstid, _pipeline->_wgsizeConstid, _pipeline->_wgoffsetConstid,
                         (unsigned)((_pipeline->_reflectFlags >> 8) & 1u),
                         _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
@@ -53947,17 +53964,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
 
     // C2-P0.6: Ensure device-level A740 PVT_MEM scratch BO BEFORE publishing compute PSO.
-    NMV2TransientBO *pvtBO = nil;
     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
+    uint64_t pvtTotalBo = 0ULL;
     if (fn->_pvtmemSizeBytes > 0u) {
-        uint64_t pvtTotalBo = 0ULL;
         if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
-            return nil;
-        }
-        pvtBO = [st _ensurePvtMemBOForTotalBytes:pvtTotalBo perItem:pvtPerItem perWave:fn->_pvtmemPerWave];
-        if (!pvtBO) {
-            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
             return nil;
         }
     }
@@ -53991,9 +54002,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctions = [resolvedLinked copy];
     pso->_shaderRes = shaderInfo;
     pso->_shaderSlab = shaderSlab;
-    pso->_pvtmemBO = pvtBO;
     pso->_pvtmemSizePerItem = pvtPerItem;
     pso->_pvtmemTotalSize = pvtPerSp;
+    pso->_pvtmemBoBytes = pvtTotalBo;
     pso->_pvtmemPerWave = fn->_pvtmemPerWave;
     pso->_hasAirCompiled = isAirCompiled;
     pso->_isOpenCL = (fn->_isOpenCL ||
