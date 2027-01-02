@@ -238,6 +238,7 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     seg_had_cp_reg_to_mem_ = false;
     seg_had_lrz_flush_ = false;
     reset_barrier_state();
+    pending_me_wait_ = false;
     dirty_domains_ = NM_DIRTY_ALL;
     current_segment_ib2_dwords_ = 0u;
     active_pass_id_ = 0u;
@@ -1265,11 +1266,17 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_ds_clear_sync() {
 }
 
 NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_cleared) {
-    static const bool sDisableFastClearSync = []() {
+    // Default fast clear sync off on A740: skipping CCU_RESOLVE_CLEAN / CACHE_CLEAN /
+    // CACHE_INVALIDATE7 while clearing NM_DIRTY_BLIT_CACHE caused Chrome 159 top-bar/text snow on
+    // hardware (opt back in explicitly via NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=0); keep A750 unchanged.
+    static const int sFastClearSyncOv = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (!e || e[0] == '\0') return -1;
+        return (e[0] != '0') ? 1 : 0;
     }();
-    if (sDisableFastClearSync || !fast_sync_enabled()) {
+    const bool disable_fast_clear_sync =
+        (sFastClearSyncOv >= 0) ? (sFastClearSyncOv != 0) : !(is_a750() || is_a8xx());
+    if (disable_fast_clear_sync || !fast_sync_enabled()) {
         if (ds_cleared) {
             const auto ev_z = CP_EVENT_WRITE7_0(
                 .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
@@ -1556,10 +1563,16 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     //   bit 5 (32u):  pure_tex_no_cche (A750 local)
     //   bit 6 (64u):  INDIRECT_READ (CACHE_CLEAN-only on indirect CS)
     //   bit 7 (128u): is_explicit_untracked (untracked explicit memoryBarrierWithScope)
-    static const bool sDisableCsTexUche = []() {
+    // On Adreno 740, skipping CACHE_CLEAN + CACHE_INVALIDATE7 on shader->shader texture barriers
+    // (emitting WFI + CP_CCHE_INVALIDATE only) leaves stale TPL1/UCHE texture lines across
+    // WindowServer BlurStateCompute -> CASDFLayer passes on macOS 27.3. Default disabled on A740
+    // (opt back in explicitly via NATIVE_METAL_DISABLE_CS_TEX_UCHE=0); keep A750 unchanged.
+    static const int sCsTexUcheOv = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (!e || e[0] == '\0') return -1;
+        return (e[0] != '0') ? 1 : 0;
     }();
+    const bool disable_cs_tex_uche = (sCsTexUcheOv >= 0) ? (sCsTexUcheOv != 0) : !(is_a750() || is_a8xx());
     static const bool sDisableShaderUcheFastSync = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
@@ -1613,7 +1626,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
            (((resource_hints & 8u) != 0u) &&
             heap_ok_for_sp && (!dirty_non_buf || allow_a740_ubwc_uche)) ||
            (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
-         (!sDisableCsTexUche &&
+         (!disable_cs_tex_uche &&
           ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
            (!is_a750() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
     if (cs_to_cs_buf) {
@@ -1847,8 +1860,22 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         !indirect_read_only &&
         (uche_inv_needed || (has_ubwc_coherency_quirk() && want_uche_clean)) &&
         (did_clean || !barrier_uche_invalidated_);
-    if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
+    // ALL_COMMANDS is the union of stages, not a separate bit. TOP_OF_PIPE
+    // survives a merged indirect + shader barrier even when hint 64 is lost.
+    // A clean for an SP reader can also satisfy a later indirect barrier.
+    // Defer the PFP wait until that consumer, even if its clean coalesces.
+    const bool cp_reader = is_indirect_read || dst_stages == 0u ||
+                           (dst_stages & NM_STAGE_TOP_OF_PIPE) != 0u;
+    auto finish_barrier = [&]() -> NmEmitStatus {
+        if (did_clean) pending_me_wait_ = true;
+        if (cp_reader && pending_me_wait_) {
+            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         return maybe_emit_bv_wait_for_br(dst_stages);
+    };
+    if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
+        return finish_barrier();
     }
 
     struct ScopedBarrierEmit {
@@ -1973,15 +2000,6 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         }
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-        // Mesa tu_cmd_buffer.cc:415-416: When CP PFP/ME will read GPU-written memory
-        // (CP_DRAW_INDIRECT_MULTI / CP_EXEC_CS_INDIRECT / SS6_INDIRECT -> ALL_COMMANDS or
-        // generic dst_stages==0), emit CP_WAIT_FOR_ME strictly after WFI so PFP never
-        // prefetches stale indirect counts before CACHE_CLEAN reaches DRAM.
-        if (did_clean &&
-            (dst_stages == 0u || (dst_stages & (NM_STAGE_ALL_COMMANDS | NM_STAGE_TOP_OF_PIPE)) != 0u)) {
-            st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-        }
         if (want_ccu_clean_color) {
             dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
             ccu_color_multi_mrt_or_layered_ = false;
@@ -2012,7 +2030,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         barrier_uche_invalidated_ = want_uche_inv ? true : (did_clean ? false : barrier_uche_invalidated_);
         barrier_cche_invalidated_ = want_uche_inv ? true : (did_clean ? false : barrier_cche_invalidated_);
         barrier_wfi_done_ = true;
-        return maybe_emit_bv_wait_for_br(dst_stages);
+        return finish_barrier();
     }
 
     // Legacy fallback path (NATIVE_METAL_DISABLE_FAST_SYNC=1): double-WFI clean-then-invalidate.
@@ -2057,7 +2075,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             barrier_cche_invalidated_ = true;
         }
         barrier_wfi_done_ = true;
-        return maybe_emit_bv_wait_for_br(dst_stages);
+        return finish_barrier();
     }
 
     if (!did_clean) {
@@ -2066,9 +2084,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         barrier_wfi_done_ = true;
-        return maybe_emit_bv_wait_for_br(dst_stages);
+        return finish_barrier();
     }
-    return maybe_emit_bv_wait_for_br(dst_stages);
+    return finish_barrier();
 }
 
 NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
